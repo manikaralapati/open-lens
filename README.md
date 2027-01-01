@@ -131,3 +131,32 @@ Existing videos keep their old look until their story is re-run; new stories get
 - Every video frame and channel caption carries an AI-presenter disclosure; YouTube uploads set `containsSyntheticMedia`.
 - Nothing publishes without editor approval; WhatsApp sends only to opted-in subscribers.
 - Editing a claim bumps the ledger version and marks only dependent outputs `needs_review`; live posts are flagged for correction.
+
+## New-website guard (Chainguard Checks)
+
+A check that fails a pull request when it adds a URL to a website your code didn't use before, and points to the file and line. It appears on the pull request as `presubmit / new-website-guard / new-websites`. It works in any repository: it reads only the git diff, installs no project dependencies and uses no network.
+
+Copy it into your repository, then open a pull request:
+
+```bash
+mkdir -p /path/to/repo/.chainguard/ci
+cp .chainguard/ci/new-website-guard.yaml /path/to/repo/.chainguard/ci/
+```
+
+Your repository needs the Chainguard GitHub App and Chainguard Checks (`chainctl develop init`).
+
+A website passes if the base branch already uses it in code or config, or lists it in `.chainguard/allowed-websites.txt`:
+
+```
+# one name per line; *.example.org allows subdomains
+api.github.com
+*.googleapis.com
+```
+
+The list is read from the base branch, so approve a website in its own pull request first.
+
+Limits:
+- It sees `http`, `https`, `ws`, `wss` and `ftp` URLs. An address written without the scheme, or assembled at run time, gets past it.
+- Anyone who can merge a change to the check or the list can weaken it. Review changes under `.chainguard/`.
+
+Demo: [pull request #2](https://github.com/manikaralapati/open-lens/pull/2) fails, then passes after the fix. The mistake was planted on purpose, in `services/agents/src/demo-report.ts`, which nothing imports.
