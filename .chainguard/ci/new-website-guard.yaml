@@ -1,0 +1,120 @@
+# Drop-in check that stops a pull request from adding a website your code didn't talk to before.
+# It reads the git diff only: no dependencies to install and no network access.
+#
+# A website is known, and passes, if the base branch already uses it in code or config, or lists it
+# in .chainguard/allowed-websites.txt (one name per line, *.example.org for subdomains). The list is
+# read from the base branch, so a pull request can't approve its own website.
+#
+# Limit: it sees addresses written as http, https, ws, wss or ftp URLs. An address assembled at run
+# time, or written without the scheme, gets past it.
+version: 1
+environment:
+  packages: [git, python-3.13]
+
+checks:
+  new-websites:
+    description: >-
+      Fails a pull request that adds a URL to a website the base branch doesn't use or allow,
+      and points to the file and line.
+    shell: python-3.13
+    script: |
+      import os, re, subprocess, sys
+
+      LIST = ".chainguard/allowed-websites.txt"
+      URL = re.compile(r"\b(?:https?|wss?|ftp)://(?:[^\s/?#'\"`<>\\]*@)?([A-Za-z0-9.-]+)", re.I)
+      # Documentation and lockfiles don't make your code talk to anyone.
+      IGNORED_FILES = re.compile(r"\.(md|mdx|rst|adoc|svg|lock)$|(^|/)(package-lock\.json|pnpm-lock\.yaml|go\.sum|LICENSE)$", re.I)
+      # Local addresses, names reserved so they never resolve, and XML or JSON schema names.
+      HARMLESS = re.compile(r"^(localhost|127\.[\d.]+|0\.0\.0\.0|(.*\.)?(example\.(com|org|net)|w3\.org|json-schema\.org)|.*\.(test|example|invalid))$")
+
+      def git(*args, ok=(0,)):
+          r = subprocess.run(["git", "-c", "core.quotepath=false", *args], capture_output=True)
+          if r.returncode not in ok:
+              sys.exit(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace')}")
+          return r.stdout.decode("utf-8", "replace")
+
+      def summary(lines):
+          print("::sandbox-summary::", *lines, "::end-sandbox-summary::", sep="\n")
+
+      def hosts(line):
+          for m in URL.finditer(line):
+              # A name completed by a variable, such as https://api.${region}.com, can't be read.
+              if line[m.end(1):m.end(1) + 1] in ("$", "{", "%"):
+                  continue
+              host = m[1].lower().strip(".-")
+              # Names without a dot are local service names, unless they are a number in disguise.
+              if ("." in host or host.isdigit()) and not HARMLESS.match(host):
+                  yield host
+
+      base = os.environ.get("CHAINGUARD_BASE_REVISION") or "HEAD^1"
+      if subprocess.run(["git", "rev-parse", "--verify", "-q", base + "^{commit}"], capture_output=True).returncode:
+          if os.environ.get("CHAINGUARD_BASE_REVISION"):
+              sys.exit(f"Base revision {base} is not in this clone")
+          summary(["### New website guard: skipped, no base commit to compare with"])
+          sys.exit(0)
+
+      fields = git("diff", "--name-status", "-z", "-M", base, "HEAD").split("\0")[:-1]
+      changed = []
+      while fields:
+          status = fields.pop(0)[0]
+          old = fields.pop(0)
+          new = fields.pop(0) if status in "RC" else old
+          if status != "D" and not IGNORED_FILES.search(new):
+              changed.append((old, new))
+      if not changed:
+          summary(["### New website guard: nothing to check, no code or config changed"])
+          sys.exit(0)
+
+      # git grep exits 1 when nothing matches. -h prints matching lines without file names.
+      known = set()
+      for line in git("grep", "-hIiE", "(https?|wss?|ftp)://", base, "--", ".",
+                      ":(exclude)*.md", ":(exclude)*.mdx", ok=(0, 1)).splitlines():
+          known.update(hosts(line))
+      allowed = []
+      if git("ls-tree", "--name-only", base, "--", LIST).strip():
+          for line in git("show", f"{base}:{LIST}").splitlines():
+              entry = line.split("#")[0].strip().lower()
+              if entry:
+                  allowed.append(entry)
+
+      def approved(host):
+          return host in known or any(
+              host == a or (a.startswith("*.") and host.endswith(a[1:])) for a in allowed)
+
+      findings = []
+      for old, new in changed:
+          paths = [old, new] if old != new else [new]
+          # --text: a .gitattributes rule must not be able to hide a file's lines.
+          diff = git("diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "-M",
+                     base, "HEAD", "--", *[":(literal)" + p for p in paths])
+          number, in_hunk = 0, False
+          for line in diff.split("\n"):
+              m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+              if m:
+                  number, in_hunk = int(m[1]), True
+              elif line.startswith("diff --git "):
+                  in_hunk = False
+              elif in_hunk and line.startswith("+"):
+                  for host in dict.fromkeys(hosts(line[1:])):
+                      if not approved(host):
+                          findings.append((new, number, host))
+                  number += 1
+
+      def esc(value, prop=False):
+          value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          return value.replace(":", "%3A").replace(",", "%2C") if prop else value
+
+      # Checks shows at most 50 annotations per check.
+      if len(findings) > 50:
+          print("All findings:", *[f"  {p}:{n} {h}" for p, n, h in findings], sep="\n")
+      for path, number, host in findings[:50]:
+          print(f"::error file={esc(path, True)},line={number},title=new website::"
+                f"{esc(host)} is not used or approved on the base branch. Remove it, or add it to {LIST} in a separate pull request.")
+
+      report = [f"### New website guard: {len(findings)} new address(es) in {len(changed)} changed file(s)"]
+      report += [f"- `{h}` at `{p}:{n}`" for p, n, h in findings[:50]]
+      if len(findings) > 50:
+          report.append("The first 50 are shown. The full list is in the log.")
+      summary(report)
+      sys.exit(1 if findings else 0)
+    timeout: 5m
